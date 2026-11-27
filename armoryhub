@@ -1094,6 +1094,30 @@ doctor() {
     esac
   fi
 
+  # 7b. Can the app actually read its files? It runs as uid 1001, and the files
+  # directory is a bind mount the operator controls. Owned by anyone else, every
+  # photo read fails with EACCES: the UI spins on "Decrypting", uploads appear to
+  # work and never render, and an archive export skips every file. On one install
+  # that was mistaken for total photo loss while all 418 files sat on disk.
+  # Checked on the host, where the fix is also applied.
+  FILES_HOST="$DATA_HOST/files"
+  if [ -d "$FILES_HOST" ]; then
+    FOWNER=$(stat -c %u "$FILES_HOST" 2>/dev/null || stat -f %u "$FILES_HOST" 2>/dev/null || echo "")
+    # One file deep as well: a chown on the directory alone after the fact leaves
+    # the files beneath it unreadable, and that is the case that looks fixed but is not.
+    FSAMPLE=$(find "$FILES_HOST" -type f 2>/dev/null | head -1 || true)
+    FSOWNER=""
+    [ -n "$FSAMPLE" ] && FSOWNER=$(stat -c %u "$FSAMPLE" 2>/dev/null || stat -f %u "$FSAMPLE" 2>/dev/null || echo "")
+    if [ -n "$FOWNER" ] && { [ "$FOWNER" != "1001" ] || { [ -n "$FSOWNER" ] && [ "$FSOWNER" != "1001" ]; }; }; then
+      bad "the files directory is not owned by the app (uid 1001)"
+      info "$FILES_HOST is owned by uid ${FOWNER}${FSOWNER:+, files inside by uid $FSOWNER}"
+      info "photos and documents cannot be read or written until this is fixed:"
+      info "  sudo chown -R 1001:1001 $FILES_HOST"
+    else
+      ok "files directory readable by the app"
+    fi
+  fi
+
   # 8. Free space
   AVAIL=$(df -Pk "$DIR" 2>/dev/null | awk 'NR==2{print int($4/1024)}' || echo 0)
   if [ "$AVAIL" -lt 1024 ]; then bad "only ${AVAIL}MB free at $DIR"
@@ -1445,6 +1469,28 @@ case "$CMD" in
     EXPLICIT_TARGET=""
     [ -n "$TARGET" ] && EXPLICIT_TARGET=yes
 
+    # A version is the image tag, and the tags are three-part: 0.1.26. Checked
+    # before anything is written, because the first thing this command used to do
+    # with a typo was pin it. `armoryhub update 1.26` wrote ARMORYHUB_VERSION=1.26
+    # to .env, the pull then failed on a tag that does not exist, and from then on
+    # every `docker compose up -d` — including the ones the portal and doctor
+    # suggest — failed on the same missing tag, on a box whose operator was trying
+    # to roll back out of trouble.
+    if [ -n "$EXPLICIT_TARGET" ]; then
+      case "$TARGET" in
+        *[!0-9.]*|.*|*.|*..*|"")
+          die "'$TARGET' is not a version — they look like 0.1.26
+    releases:  https://github.com/marcjwrigg/armoryhub-selfhost-install/releases" ;;
+      esac
+      case "$TARGET" in
+        *.*.*) ;;
+        *.*) die "'$TARGET' is not a version — did you mean 0.$TARGET?
+    releases:  https://github.com/marcjwrigg/armoryhub-selfhost-install/releases" ;;
+        *) die "'$TARGET' is not a version — they look like 0.1.26
+    releases:  https://github.com/marcjwrigg/armoryhub-selfhost-install/releases" ;;
+      esac
+    fi
+
     if [ -z "$TARGET" ]; then
       # What new installs currently get. Authoritative, and one request.
       TARGET=$(latest_version)
@@ -1542,7 +1588,6 @@ case "$CMD" in
     fi
 
     if [ -n "$TARGET" ] && [ "$TARGET" != "$CURRENT" ]; then
-      pin_version "$TARGET"
       echo "  ${CURRENT:-unknown} -> $TARGET"
     elif [ -n "$TARGET" ]; then
       echo "  forcing a re-pull and restart of $TARGET"
@@ -1552,7 +1597,23 @@ case "$CMD" in
     # while the instance is still running on its current version.
     compose_refresh quiet || true
 
-    docker compose pull
+    # Pull FIRST, pin SECOND. The environment variable outranks .env for compose, so
+    # this pulls the target without touching the file. A tag that does not exist, or
+    # a registry that cannot be reached, therefore leaves the install exactly as it
+    # was: still pinned to the version that is running, still able to `up -d`.
+    # Nothing is stopped until the image that replaces it is on the box.
+    if [ -n "$TARGET" ]; then
+      if ! ARMORYHUB_VERSION="$TARGET" docker compose pull; then
+        printf '\n'
+        bad "could not pull $TARGET — nothing was changed"
+        info "still pinned to ${CURRENT:-the current version}; the running containers were not touched"
+        info "releases:  https://github.com/marcjwrigg/armoryhub-selfhost-install/releases"
+        exit 1
+      fi
+      pin_version "$TARGET"
+    else
+      docker compose pull
+    fi
     docker compose down --remove-orphans
     docker compose up -d
 
